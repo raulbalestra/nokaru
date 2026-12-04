@@ -110,8 +110,8 @@ MANNEQUIN = {"gender": 0.5, "age": 0.5, "muscle": 0.6, "weight": 0.45, "proporti
 human = HumanService.create_human(macro_detail_dict=MANNEQUIN)
 rig = HumanService.add_builtin_rig(human, "default_no_toes")
 bpy.context.view_layer.update()
-masks = muscle_masks(human, rig)          # in the rest pose, before anything moves
-paint(human, masks, PRIMARY_MUSCLES, SECONDARY_MUSCLES)
+masks, fibre = muscle_masks(human, rig)   # in the rest pose, before anything moves
+paint(human, masks, fibre, PRIMARY_MUSCLES, SECONDARY_MUSCLES)
 
 
 def wpos(bone, tail=False):
@@ -183,7 +183,29 @@ def figure_material():
     base = mix(a_s.outputs["Fac"], hex_rgba(FIGURE), hex_rgba(SECONDARY))
     strength = math_("MULTIPLY_ADD", effort.outputs[0], 0.35, 0.65)      # 0.65 .. 1.0
     col = mix(math_("MULTIPLY", a_p.outputs["Fac"], strength), base, hex_rgba(PRIMARY))
-    nt.links.new(col, bsdf.inputs["Base Color"])
+    # Detail: grooves between muscle heads, fibre stripes, both also as relief
+    a_b = nt.nodes.new("ShaderNodeAttribute"); a_b.attribute_name = "nk_border"
+    a_f = nt.nodes.new("ShaderNodeAttribute"); a_f.attribute_name = "nk_fiber"
+    a_m = nt.nodes.new("ShaderNodeAttribute"); a_m.attribute_name = "nk_musc"
+    stripe = math_("MULTIPLY_ADD", math_("SINE", a_f.outputs["Fac"]), 0.5, 0.5)          # 0..1
+    fib_amt = math_("MULTIPLY_ADD", a_p.outputs["Fac"], 0.22, math_("MULTIPLY", a_m.outputs["Fac"], 0.07))
+    shade = math_("SUBTRACT", 1.0, math_("ADD", math_("MULTIPLY", stripe, fib_amt),
+                                          math_("MULTIPLY", a_b.outputs["Fac"], 0.45)))
+    darken = nt.nodes.new("ShaderNodeMix"); darken.data_type = "RGBA"; darken.blend_type = "MULTIPLY"
+    darken.inputs["Factor"].default_value = 1.0
+    nt.links.new(col, [i for i in darken.inputs if i.identifier == "A_Color"][0])
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    for k in range(3):
+        nt.links.new(shade, comb.inputs[k])
+    nt.links.new(comb.outputs[0], [i for i in darken.inputs if i.identifier == "B_Color"][0])
+    nt.links.new([o for o in darken.outputs if o.identifier == "Result_Color"][0], bsdf.inputs["Base Color"])
+    bump = nt.nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.35
+    bump.inputs["Distance"].default_value = 0.004
+    height = math_("SUBTRACT", math_("MULTIPLY", stripe, math_("MULTIPLY", a_m.outputs["Fac"], 0.25)),
+                   a_b.outputs["Fac"])
+    nt.links.new(height, bump.inputs["Height"])
+    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
     bsdf.inputs["Emission Color"].default_value = hex_rgba(PRIMARY)
     nt.links.new(math_("MULTIPLY", math_("MULTIPLY", a_p.outputs["Fac"], effort.outputs[0]), 1.6),
                  bsdf.inputs["Emission Strength"])
@@ -197,6 +219,8 @@ pump = human.modifiers.new("Pump", "DISPLACE")   # after the armature: swells al
 pump.vertex_group = "nk_primary"
 pump.mid_level = 0.0
 pump.strength = 0.0
+smooth = human.modifiers.new("Smooth", "SUBSURF")  # last: rounds the shape and the attribute edges
+smooth.levels, smooth.render_levels = 1, 1
 for o in bpy.data.objects:
     if o.type == "MESH" and o is not human and o.parent in (human, rig):
         o.hide_render = True  # helper meshes, eyes etc.
@@ -303,12 +327,12 @@ for fc in sled.animation_data.action.fcurves if hasattr(sled.animation_data.acti
         k.easing = "EASE_IN_OUT"
 
 # --- Camera and light -----------------------------------------------------------------------
-look = hc + d * 0.35 + t * 0.05
+look = hc + d * 0.30 + t * 0.10
 cam_data = bpy.data.cameras.new("Cam")
 cam_data.lens = 50
 cam = bpy.data.objects.new("Cam", cam_data)
 scene.collection.objects.link(cam)
-cam.location = look + Vector((4.4, -s * 0.8, 0.9))
+cam.location = look + Vector((3.0, -s * 0.55, 0.65))
 tr = cam.constraints.new("TRACK_TO")
 tr.target = empty("Look", look)
 tr.track_axis, tr.up_axis = "TRACK_NEGATIVE_Z", "UP_Y"

@@ -16,7 +16,7 @@ from mathutils import Vector
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 addon_utils.enable("bl_ext.blender_org.mpfb", default_set=True)
 from bl_ext.blender_org.mpfb.services.humanservice import HumanService  # noqa: E402
-from muscles import MUSCLES, muscle_masks  # noqa: E402
+from muscles import HEADS, muscle_masks  # noqa: E402
 
 OUT = Path(sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else "/tmp/atlas")
 OUT.mkdir(parents=True, exist_ok=True)
@@ -28,10 +28,10 @@ MANNEQUIN = {"gender": 0.5, "age": 0.5, "muscle": 0.6, "weight": 0.45, "proporti
 human = HumanService.create_human(macro_detail_dict=MANNEQUIN)
 rig = HumanService.add_builtin_rig(human, "default_no_toes")
 bpy.context.view_layer.update()
-masks = muscle_masks(human, rig)
+masks, fibre = muscle_masks(human, rig)
 
 # Vertex colour: the strongest muscle's hue, over a grey base
-names = list(MUSCLES)
+names = HEADS
 cols = human.data.color_attributes.new("atlas", "FLOAT_COLOR", "POINT")
 base = (0.78, 0.80, 0.79)
 for i in range(len(human.data.vertices)):
