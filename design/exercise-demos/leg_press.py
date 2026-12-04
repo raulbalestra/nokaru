@@ -14,8 +14,10 @@ import addon_utils
 import bpy
 from mathutils import Matrix, Vector
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 addon_utils.enable("bl_ext.blender_org.mpfb", default_set=True)
 from bl_ext.blender_org.mpfb.services.humanservice import HumanService  # noqa: E402
+from muscles import muscle_masks, paint  # noqa: E402
 
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 MODE = ARGS[0] if ARGS else "--stills"
@@ -25,8 +27,16 @@ OUT = Path(ARGS[1] if len(ARGS) > 1 else "/tmp/leg_press").expanduser()
 BG = "#131917"       # surface (dark theme): the card the clip sits on
 FLOOR = "#1B2320"    # surface2
 ACCENT = "#4CE0BE"   # accent
-FIGURE = "#C9CFCB"   # light clay mannequin
+FIGURE = "#B9C0BC"   # light clay mannequin
 METAL = "#3A4542"
+PRIMARY = "#F0392B"    # the muscles doing the work: strong, glows with effort
+SECONDARY = "#F2A08A"  # helpers: light
+PRIMARY_MUSCLES = ["quads", "glutes"]
+SECONDARY_MUSCLES = ["hamstrings", "adductors"]
+KNEE_POLE = float(__import__("os").environ.get("KNEE_POLE", "-90"))
+PUMP = 0.010           # metres the working muscle swells at peak effort
+# Effort through the loop (frame, 0..1): loaded on the way down, peak mid-push
+EFFORT = [(1, 0.25), (8, 0.30), (56, 0.75), (61, 0.85), (73, 1.0), (85, 0.55), (97, 0.25)]
 
 # --- Pose geometry --------------------------------------------------------------------------
 RECLINE = math.radians(50)     # torso back from vertical
@@ -100,6 +110,8 @@ MANNEQUIN = {"gender": 0.5, "age": 0.5, "muscle": 0.6, "weight": 0.45, "proporti
 human = HumanService.create_human(macro_detail_dict=MANNEQUIN)
 rig = HumanService.add_builtin_rig(human, "default_no_toes")
 bpy.context.view_layer.update()
+masks = muscle_masks(human, rig)          # in the rest pose, before anything moves
+paint(human, masks, PRIMARY_MUSCLES, SECONDARY_MUSCLES)
 
 
 def wpos(bone, tail=False):
@@ -133,14 +145,58 @@ reach_top = TOP_REACH * (L1 + L2)
 reach_bottom = math.sqrt(L1 ** 2 + L2 ** 2 - 2 * L1 * L2 * math.cos(BOTTOM_KNEE))
 
 # --- Materials ------------------------------------------------------------------------------
-m_fig = material("figure", FIGURE, rough=0.55)
 m_metal = material("metal", METAL, rough=0.35, metal=0.6)
 m_pad = material("pad", "#262E2B", rough=0.8)
 m_accent = material("accent", ACCENT, rough=0.4)
 m_floor = material("floor", BG, rough=0.9)  # same as the background: no horizon line
 
+def figure_material():
+    """Clay figure; nk_secondary tints light, nk_primary tints strong and glows with effort."""
+    m = material("figure", FIGURE, rough=0.55)
+    nt = m.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    a_p = nt.nodes.new("ShaderNodeAttribute"); a_p.attribute_name = "nk_primary"
+    a_s = nt.nodes.new("ShaderNodeAttribute"); a_s.attribute_name = "nk_secondary"
+    effort = nt.nodes.new("ShaderNodeValue"); effort.name = "Effort"
+
+    def mix(fac, a, b):
+        n = nt.nodes.new("ShaderNodeMix"); n.data_type = "RGBA"
+        nt.links.new(fac, n.inputs["Factor"])
+        ia = [i for i in n.inputs if i.identifier == "A_Color"][0]
+        ib = [i for i in n.inputs if i.identifier == "B_Color"][0]
+        for sock, v in ((ia, a), (ib, b)):
+            if isinstance(v, tuple):
+                sock.default_value = v
+            else:
+                nt.links.new(v, sock)
+        return [o for o in n.outputs if o.identifier == "Result_Color"][0]
+
+    def math_(op, *args):
+        n = nt.nodes.new("ShaderNodeMath"); n.operation = op
+        for sock, v in zip(n.inputs, args):
+            if isinstance(v, float):
+                sock.default_value = v
+            else:
+                nt.links.new(v, sock)
+        return n.outputs[0]
+
+    base = mix(a_s.outputs["Fac"], hex_rgba(FIGURE), hex_rgba(SECONDARY))
+    strength = math_("MULTIPLY_ADD", effort.outputs[0], 0.35, 0.65)      # 0.65 .. 1.0
+    col = mix(math_("MULTIPLY", a_p.outputs["Fac"], strength), base, hex_rgba(PRIMARY))
+    nt.links.new(col, bsdf.inputs["Base Color"])
+    bsdf.inputs["Emission Color"].default_value = hex_rgba(PRIMARY)
+    nt.links.new(math_("MULTIPLY", math_("MULTIPLY", a_p.outputs["Fac"], effort.outputs[0]), 1.6),
+                 bsdf.inputs["Emission Strength"])
+    return m, effort
+
+
+m_fig, effort_node = figure_material()
 human.data.materials.clear()
 human.data.materials.append(m_fig)
+pump = human.modifiers.new("Pump", "DISPLACE")   # after the armature: swells along posed normals
+pump.vertex_group = "nk_primary"
+pump.mid_level = 0.0
+pump.strength = 0.0
 for o in bpy.data.objects:
     if o.type == "MESH" and o is not human and o.parent in (human, rig):
         o.hide_render = True  # helper meshes, eyes etc.
@@ -216,7 +272,7 @@ for side, x in (("L", 1), ("R", -1)):
     a = empty(f"Ankle.{side}", hip[side] + spread + d * reach_top, sled)
     tt = empty(f"Toe.{side}", a.location + u * FOOT + d * 0.02, sled)
     kp = empty(f"KneePole.{side}", hip[side] + spread * 3 + d * 0.5 + u * 0.9)
-    ik(f"lowerleg02.{side}", a, 4, kp)
+    ik(f"lowerleg02.{side}", a, 4, kp, pole_angle=KNEE_POLE)
     ik(f"foot.{side}", tt, 1)
     w = empty(f"Hand.{side}", hc + Vector((x * 0.30, 0, 0)) - seat_n * 0.05 + seat_along * 0.06)
     ep = empty(f"ElbowPole.{side}", hc + Vector((x * 0.7, 0, 0)) + b * 0.4 + t * 0.2)
@@ -236,6 +292,11 @@ keys = [(1, reach_top), (8, reach_top), (56, reach_bottom), (61, reach_bottom), 
 for f, r in keys:
     sled.location = hc + d * r
     sled.keyframe_insert("location", frame=f)
+for f, e in EFFORT:
+    effort_node.outputs[0].default_value = e
+    effort_node.outputs[0].keyframe_insert("default_value", frame=f)
+    pump.strength = PUMP * e
+    pump.keyframe_insert("strength", frame=f)
 for fc in sled.animation_data.action.fcurves if hasattr(sled.animation_data.action, "fcurves") else []:
     for k in fc.keyframe_points:
         k.interpolation = "SINE"
@@ -267,8 +328,8 @@ def light(name, kind, loc, energy, size=1.0, color=(1, 1, 1)):
     c.track_axis, c.up_axis = "TRACK_NEGATIVE_Z", "UP_Y"
 
 
-light("Key", "AREA", look + Vector((2.5, -s * 2.0, 2.5)), 900, 2.5)
-light("Fill", "AREA", look + Vector((3.0, s * 2.5, 0.8)), 220, 3.0)
+light("Key", "AREA", look + Vector((2.5, -s * 2.0, 2.5)), 420, 2.5)
+light("Fill", "AREA", look + Vector((3.0, s * 2.5, 0.8)), 160, 3.0)
 light("Rim", "AREA", look + Vector((-2.5, s * 0.5, 2.2)), 600, 1.5, (0.75, 1.0, 0.92))
 
 world = bpy.data.worlds.new("World")
@@ -282,9 +343,9 @@ engines = {e.identifier for e in bpy.types.RenderSettings.bl_rna.properties["eng
 scene.render.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in engines else "BLENDER_EEVEE"
 scene.render.resolution_x, scene.render.resolution_y = 1080, 608
 scene.render.image_settings.file_format = "PNG"
-scene.view_settings.view_transform = "AgX" if "AgX" in [v.identifier for v in scene.view_settings.bl_rna.properties["view_transform"].enum_items] else "Filmic"
+scene.view_settings.view_transform = "Standard"  # keeps the muscle colour true under bright light
 scene.view_settings.look = "None"
-scene.view_settings.exposure = -0.3
+scene.view_settings.exposure = -0.6
 
 OUT.mkdir(parents=True, exist_ok=True)
 bpy.ops.wm.save_as_mainfile(filepath=str(OUT / "leg_press.blend"))
